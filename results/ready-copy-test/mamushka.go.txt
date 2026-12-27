@@ -1,0 +1,636 @@
+// Package mamushka: ejemplo de referencia de la propuesta "la clave nueva dentro de la clave vieja".
+//
+// Cada clave nueva se agrega a la lista como una entrada más: por fuera tiene forma de clave clásica, para
+// que los lectores viejos no rechacen la lista, y adentro, en el miembro "current" (nombre provisorio), lleva
+// el JWK completo de la clave nueva. Cada clave nueva estrena entrada y kid; nunca se cambia una por otra
+// bajo el mismo kid. A las claves de siempre se recomienda ponerles ese miembro desde el primer día, con
+// ellas mismas adentro. El lector entiende las que lo traen y las que no.
+//
+// Es un ejemplo para probar la idea. No es una biblioteca lista para producción: solo verifica la firma
+// (RS256 y ML-DSA-65), no los datos del token (iss, aud, exp).
+package mamushka
+
+import (
+	"context"
+	"crypto"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math/big"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Member es el nombre provisorio del miembro que lleva la clave vigente.
+const Member = "current"
+
+var falla string // la falla que se simula; vacía: ninguna
+
+var (
+	ErrFormat   = errors.New("token mal formado")
+	ErrCrit     = errors.New("el token exige una extensión que este lector no conoce")
+	ErrAlg      = errors.New("algoritmo no aceptado por este destinatario")
+	ErrList     = errors.New("la lista está mal formada")
+	ErrNoKey    = errors.New("no hay una clave con ese kid")
+	ErrUnusable = errors.New("la clave no se puede usar")
+	ErrMismatch = errors.New("la clave vigente es de otro algoritmo")
+	ErrSig      = errors.New("firma inválida")
+	ErrSeal     = errors.New("el número no corresponde a la clave de adentro")
+	ErrStale    = errors.New("todavía no se puede volver a pedir la lista")
+)
+
+// Wrap pone una clave adentro de otra con el mismo kid. Para una clave de siempre, las
+// dos son la misma. Para una clave nueva está NewEntry.
+// Rechaza material privado en cualquiera de las dos, claves sin kid, claves con kid distinto y una clave
+// de afuera que no sea clásica.
+func Wrap(outer, current map[string]any) (map[string]any, error) {
+	for _, k := range []map[string]any{outer, current} {
+		for _, p := range []string{"d", "p", "q", "dp", "dq", "qi", "oth", "k", "priv"} {
+			if _, ok := k[p]; ok {
+				return nil, fmt.Errorf("miembro privado %q: no se publica", p)
+			}
+		}
+		if _, ok := k[Member]; ok {
+			return nil, errors.New("un solo nivel: la clave ya trae otra adentro")
+		}
+	}
+	if kty, _ := outer["kty"].(string); !slices.Contains([]string{"RSA", "EC", "OKP"}, kty) {
+		return nil, errors.New("la clave de afuera no es clásica: los lectores viejos no la entenderían")
+	}
+	kid, _ := outer["kid"].(string)
+	if kid == "" {
+		return nil, errors.New("la clave no tiene kid")
+	}
+	if current["kid"] != kid {
+		return nil, errors.New("la clave de adentro no lleva el mismo kid que la de afuera")
+	}
+	r := maps.Clone(outer)
+	r[Member] = current
+	return r, nil
+}
+
+// Thumbprint calcula la huella de una clave pública (RFC 7638, SHA-256). El kid no entra en la cuenta.
+func Thumbprint(k map[string]any) (string, error) {
+	kty, _ := k["kty"].(string)
+	req := map[string][]string{"RSA": {"e", "kty", "n"}, "AKP": {"alg", "kty", "pub"}}[kty]
+	if req == nil {
+		return "", ErrUnusable
+	}
+	m := map[string]string{}
+	for _, f := range req {
+		v, _ := k[f].(string)
+		if _, err := b64(v); v == "" || (f != "alg" && f != "kty" && err != nil) {
+			return "", ErrUnusable
+		}
+		m[f] = v
+	}
+	b, err := json.Marshal(m) // ordena los nombres y no agrega espacios, como pide la norma
+	if err != nil {
+		return "", err
+	}
+	h := sha256.Sum256(b)
+	return base64.RawURLEncoding.EncodeToString(h[:]), nil
+}
+
+// NewEntry arma la entrada que el emisor agrega a su lista por cada clave nueva: afuera una clave clásica
+// que no firma nunca, adentro la nueva, y como kid la huella de la nueva. Ese kid va en los tokens.
+func NewEntry(current map[string]any) (map[string]any, error) {
+	outer, err := Facade("")
+	if err != nil {
+		return nil, err
+	}
+	return WrapSealed(outer, current)
+}
+
+// List arma la lista completa del emisor: cada clave de siempre con su lugar listo, o sea con ella misma
+// adentro, y después las entradas de las claves nuevas. entries son resultados de NewEntry, que el emisor
+// guarda: no hay que volver a crearlos en cada publicación. Al empezar puede no haber ninguna.
+// Rechaza las entradas rotas y los kid o las claves de afuera repetidos.
+func List(classical, entries []map[string]any) ([]byte, error) {
+	keys := make([]map[string]any, 0, len(classical)+len(entries))
+	for _, k := range classical {
+		w, err := Wrap(k, k)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, w)
+	}
+	keys = append(keys, entries...)
+	kids, material := map[any]bool{}, map[any]bool{}
+	for _, k := range keys {
+		in, ok := k[Member].(map[string]any)
+		if !ok {
+			return nil, errors.New("una entrada no trae una clave adentro")
+		}
+		o := maps.Clone(k)
+		delete(o, Member)
+		if _, err := Wrap(o, in); err != nil {
+			return nil, err
+		}
+		m := fmt.Sprint(k["kty"], k["crv"], k["n"], k["e"], k["x"], k["y"])
+		if kids[k["kid"]] || material[m] {
+			return nil, errors.New("hay un kid o una clave de afuera repetidos")
+		}
+		kids[k["kid"]], material[m] = true, true
+	}
+	return json.Marshal(map[string]any{"keys": keys})
+}
+
+// WrapSealed hace lo mismo con una clave de afuera elegida por el emisor. outer tiene que ser una clave
+// clásica nueva, no una repetida: hay lectores viejos que toman dos entradas con la misma clave como una sola.
+func WrapSealed(outer, current map[string]any) (map[string]any, error) {
+	id, err := Thumbprint(current)
+	if err != nil {
+		return nil, err
+	}
+	o, c := maps.Clone(outer), maps.Clone(current)
+	o["kid"], c["kid"] = id, id
+	return Wrap(o, c)
+}
+
+// Facade genera una clave clásica de afuera para una clave nueva. No va a firmar nunca nada, así que su
+// parte privada se descarta acá mismo. Si hay que retirarla, se reemplaza por otra sin tocar el kid ni la
+// clave de adentro.
+func Facade(kid string) (map[string]any, error) {
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, err
+	}
+	enc := base64.RawURLEncoding.EncodeToString
+	return map[string]any{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid,
+		"n": enc(k.N.Bytes()), "e": enc(big.NewInt(int64(k.E)).Bytes())}, nil
+}
+
+// Reader es el lector de un destinatario para un emisor. Se puede usar desde varias gorutinas.
+type Reader struct {
+	// Fetch descarga el JWK Set. Si lo que llega no es una lista, se conserva la copia anterior. Tiene que pedir que cualquier copia intermedia se revalide con el origen,
+	// y tener un tiempo límite.
+	Fetch  func() ([]byte, error)
+	Accept []string // algoritmos que acepta este destinatario; obligatorio
+	Open   bool     // true: ya pidió la clave nueva, abre la mamushka. false: usa la de siempre
+	Sealed bool     // el número como sello, a votación: la huella de la clave de adentro tiene que ser el kid
+
+	// Old y OldUntil cubren el pase de la clave vieja a la nueva: hasta esa fecha se aceptan además
+	// estos algoritmos, solo con las claves de siempre: la de afuera de una clave nueva no vale nunca.
+	// Pasada la fecha, solo Accept.
+	Old      []string
+	OldUntil time.Time
+
+	// MaxAge es la edad máxima de la copia guardada; obligatoria. Se controla cada vez que se usa, así que
+	// también renueva la copia que quedó mucho tiempo sin usar. Si no se puede renovar, se rechaza.
+	MaxAge time.Duration
+	// MinRefetch es la espera mínima entre relecturas en busca de una clave que no está en la copia, para
+	// que un token falso no provoque descargas sin fin. Obligatoria, y no mayor que MaxAge. La primera
+	// descarga buena no cuenta: al arrancar puede haber dos descargas seguidas.
+	// Renovar una copia vencida no usa esta espera, sino retryExpired.
+	MinRefetch time.Duration
+
+	mu      sync.Mutex // cuida lo que sigue; nunca se retiene mientras se espera la red
+	cache   []byte
+	version int       // sube con cada descarga buena
+	fetched time.Time // comienzo de la última descarga buena
+	search  time.Time // último intento que cuenta para MinRefetch
+	failed  time.Time // última renovación fallida
+	flight  *flight   // descarga en curso, si hay
+	now     func() time.Time
+}
+
+// retryExpired es la espera después de una renovación fallida. Es corta para volver a andar apenas el
+// servidor se recupera, y alcanza para no castigar a un servidor caído.
+const retryExpired = time.Second
+
+// flight es una descarga en curso. Los que llegan mientras tanto esperan el mismo resultado.
+type flight struct {
+	done chan struct{}
+	err  error
+}
+
+// HTTPFetch devuelve una función Fetch que descarga url, siempre por HTTPS, también si
+// el servidor la desvía a otra dirección.
+func HTTPFetch(c *http.Client, url string, maxBytes int64, timeout time.Duration) func() ([]byte, error) {
+	safe := *c
+	safe.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" {
+			return errors.New("la lista se pide solo por HTTPS")
+		}
+		if c.CheckRedirect != nil {
+			return c.CheckRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("demasiadas redirecciones")
+		}
+		return nil
+	}
+	return func() ([]byte, error) {
+		if !strings.HasPrefix(url, "https://") {
+			return nil, errors.New("la lista se pide solo por HTTPS")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Cache-Control", "no-cache")
+		res, err := safe.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("la lista respondió %s", res.Status)
+		}
+		doc, err := io.ReadAll(io.LimitReader(res.Body, maxBytes+1))
+		if err == nil && int64(len(doc)) > maxBytes {
+			err = errors.New("la lista supera el tamaño máximo")
+		}
+		return doc, err
+	}
+}
+
+func (r *Reader) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// load renueva la copia guardada si pasó la espera que corresponde: una cuando la copia está vencida o
+// todavía no hay, otra cuando se busca una clave que no está. Si ya hay una descarga en curso, espera esa.
+func (r *Reader) load() error {
+	r.mu.Lock()
+	if f := r.flight; f != nil {
+		r.mu.Unlock()
+		<-f.done
+		return f.err
+	}
+	t := r.clock()
+	expired := r.version == 0 || t.Sub(r.fetched) >= r.MaxAge
+	last, wait := r.search, r.MinRefetch
+	if expired {
+		last, wait = r.failed, retryExpired
+	}
+	if !last.IsZero() && t.Sub(last) < wait {
+		r.mu.Unlock()
+		return ErrStale
+	}
+	f := &flight{done: make(chan struct{}), err: errors.New("la descarga se interrumpió")}
+	r.flight = f
+	r.mu.Unlock()
+
+	var doc []byte
+	defer func() {
+		r.mu.Lock()
+		if expired && f.err != nil {
+			r.failed = t
+		} else if r.version > 0 {
+			r.search = t
+		}
+		if f.err == nil {
+			r.cache, r.fetched = doc, t
+			r.version++
+		}
+		r.flight = nil
+		r.mu.Unlock()
+		close(f.done)
+	}()
+	doc, f.err = r.Fetch()
+	if f.err == nil {
+		doc, f.err = estropear(doc)
+	}
+	if f.err == nil {
+		_, f.err = entries(doc) // una respuesta que no es una lista no reemplaza la copia buena
+	}
+	return f.err
+}
+
+// saved devuelve la copia guardada, su versión y si todavía está vigente.
+func (r *Reader) saved() ([]byte, int, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cache, r.version, r.version > 0 && (r.clock().Sub(r.fetched) < r.MaxAge || falla == "L20")
+}
+
+type header struct{ alg, kid string }
+type jwk struct{ kty, alg, kid, n, e, pub string }
+
+// object lee un objeto JSON respetando mayúsculas y minúsculas en los nombres, como pide la norma.
+// Los structs de encoding/json no sirven para esto: toman "ALG" como si fuera "alg".
+func object(raw []byte) (map[string]json.RawMessage, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, errors.New("no es un objeto")
+	}
+	return m, nil
+}
+
+// texts copia en cada destino el miembro de ese nombre. Da false si alguno está y no es un texto.
+func texts(m map[string]json.RawMessage, dst map[string]*string) bool {
+	for name, d := range dst {
+		raw, ok := m[name]
+		if !ok {
+			continue
+		}
+		var v *string
+		if json.Unmarshal(raw, &v) != nil || v == nil {
+			return false
+		}
+		*d = *v
+	}
+	return true
+}
+
+func b64(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString(s) }
+
+// Verify comprueba la firma de un JWS compacto.
+func (r *Reader) Verify(token string) error {
+	if r.MaxAge <= 0 {
+		return errors.New("falta la edad máxima de la copia guardada")
+	}
+	if r.MinRefetch <= 0 || r.MinRefetch > r.MaxAge {
+		return errors.New("falta la espera mínima entre descargas, o es mayor que la edad máxima")
+	}
+	p := strings.Split(token, ".")
+	if len(p) != 3 {
+		return ErrFormat
+	}
+	hb, err := b64(p[0])
+	if err != nil {
+		return ErrFormat
+	}
+	m, err := object(hb)
+	if err != nil {
+		return ErrFormat
+	}
+	var h header
+	if !texts(m, map[string]*string{"alg": &h.alg, "kid": &h.kid}) || h.kid == "" {
+		return ErrFormat
+	}
+	if _, ok := m["crit"]; ok {
+		return ErrCrit
+	}
+	old := false
+	if !slices.Contains(r.Accept, h.alg) {
+		if !slices.Contains(r.Old, h.alg) || !r.clock().Before(r.OldUntil) {
+			return ErrAlg
+		}
+		old = true
+	}
+	sig, err := b64(p[2])
+	if err != nil {
+		return ErrFormat
+	}
+	k, err := r.find(h)
+	if err != nil {
+		return err
+	}
+	if err := check(k, []byte(p[0]+"."+p[1]), sig); err != nil {
+		return err
+	}
+	if old && !r.clock().Before(r.OldUntil) {
+		return ErrAlg // el plazo venció mientras se verificaba
+	}
+	return nil
+}
+
+// find busca la clave en la copia guardada y la renueva cuando hace falta.
+func (r *Reader) find(h header) (*jwk, error) {
+	doc, version, ok := r.saved()
+	if !ok {
+		err := r.load()
+		if doc, version, ok = r.saved(); !ok {
+			if err == nil {
+				err = ErrStale
+			}
+			return nil, err
+		}
+	}
+	k, err := r.pick(doc, h)
+	if err == nil {
+		return k, nil
+	}
+	// La copia puede ser vieja aunque el kid esté: también se relee si no coincide el algoritmo.
+	if falla == "L10" {
+		return nil, err
+	}
+	loadErr := r.load()
+	if newer, v, ok := r.saved(); ok && v != version {
+		k, err = r.pick(newer, h)
+	}
+	if err != nil {
+		return nil, errors.Join(err, loadErr) // si no se pudo renovar, que también se sepa
+	}
+	return k, nil
+}
+
+// entries separa las entradas de la lista sin interpretarlas.
+func entries(doc []byte) ([]json.RawMessage, error) {
+	set, err := object(doc)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrList, err)
+	}
+	var keys []json.RawMessage
+	if err := json.Unmarshal(set["keys"], &keys); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrList, err)
+	}
+	if keys == nil {
+		return nil, fmt.Errorf("%w: keys no es una lista", ErrList)
+	}
+	return keys, nil
+}
+
+// pick elige la clave por kid y abre solo esa. Las demás no se interpretan.
+func (r *Reader) pick(doc []byte, h header) (*jwk, error) {
+	keys, err := entries(doc)
+	if err != nil {
+		return nil, err
+	}
+	var raw json.RawMessage
+	var m map[string]json.RawMessage
+	for _, one := range keys {
+		var kid string
+		o, err := object(one)
+		if err == nil && falla == "L7" && r.Open && m == nil && o[Member] != nil {
+			return primera(o, h)
+		}
+		if err != nil || !texts(o, map[string]*string{"kid": &kid}) || kid != h.kid {
+			continue
+		}
+		if m != nil {
+			return nil, fmt.Errorf("%w: kid repetido", ErrUnusable)
+		}
+		raw, m = one, o
+	}
+	if m == nil {
+		return nil, ErrNoKey
+	}
+	if r.Open && !(falla == "L19" && slices.Contains(r.Old, h.alg)) {
+		// Si hay una adentro vale esa, aunque no se entienda: nunca se vuelve a la de afuera.
+		// Si no hay, es una clave de siempre, y más abajo solo sirve si su algoritmo es el del token,
+		// que ya se comprobó que este destinatario acepta.
+		in, ok := m[Member]
+		if falla == "L1" {
+			in, ok = m["curent"]
+		}
+		if !ok {
+			return keyFrom(m, h)
+		}
+		if falla != "L21" && string(in) == `"self"` { // la marca corta: "soy la misma"
+			return keyFrom(m, h)
+		}
+		if string(in[:1]) == `"` && string(in) != `"self"` && falla != "P1" && conHuella { // la huella como texto
+			return porHuella(raw, m, in, h)
+		}
+		switch falla {
+		case "L2":
+			var txt string
+			if json.Unmarshal(in, &txt) != nil {
+				return nil, ErrUnusable
+			}
+			in = []byte(txt)
+		case "L3":
+			var l []json.RawMessage
+			if json.Unmarshal(in, &l) != nil || len(l) == 0 {
+				return nil, ErrUnusable
+			}
+			in = l[0]
+		}
+		fuera := m
+		if m, err = object(in); err != nil {
+			return nil, ErrUnusable
+		}
+		if _, ok := m[Member]; ok {
+			return nil, fmt.Errorf("%w: hay más de un nivel", ErrUnusable)
+		}
+		if v, ok := m["jkt"]; ok && falla != "P1" {
+			return porHuella(raw, fuera, v, h)
+		}
+		if string(m["self"]) == "true" && falla != "P1" {
+			return keyFrom(fuera, h)
+		}
+		if conOperacion && falla != "P1" {
+			if m, in, err = resolver(fuera, m); err != nil {
+				return nil, err
+			}
+		}
+		if falla == "L8" {
+			m = maps.Clone(m)
+			m["alg"] = fuera["alg"]
+		}
+		if falla == "L15" && string(m["kty"]) != string(fuera["kty"]) {
+			return nil, ErrUnusable
+		}
+		if falla == "L9" {
+			if k, err := keyFrom(m, h); err == nil {
+				return k, nil
+			}
+			return keyFrom(fuera, h)
+		}
+		if r.Sealed {
+			if err := checkSeal(raw, in, h.kid); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return keyFrom(m, h)
+}
+
+// keyFrom arma la clave elegida y comprueba que sirva para verificar este token.
+func keyFrom(m map[string]json.RawMessage, h header) (*jwk, error) {
+	var k jwk
+	use := "sig"
+	if !texts(m, map[string]*string{"kty": &k.kty, "alg": &k.alg, "kid": &k.kid, "n": &k.n, "e": &k.e, "pub": &k.pub, "use": &use}) {
+		return nil, ErrUnusable
+	}
+	if k.kid != h.kid {
+		return nil, fmt.Errorf("%w: el kid de adentro no coincide", ErrUnusable)
+	}
+	if use != "sig" {
+		return nil, fmt.Errorf("%w: no es para firmas", ErrUnusable)
+	}
+	if ops, ok := m["key_ops"]; ok {
+		var l []string
+		if json.Unmarshal(ops, &l) != nil || !slices.Contains(l, "verify") {
+			return nil, fmt.Errorf("%w: no es para verificar", ErrUnusable)
+		}
+	}
+	if k.alg != h.alg {
+		return nil, ErrMismatch
+	}
+	return &k, nil
+}
+
+// checkSeal comprueba que kid sea la huella de la clave de adentro, salvo que sea la misma de afuera.
+func checkSeal(outer, inner json.RawMessage, kid string) error {
+	var o, i map[string]any
+	if json.Unmarshal(outer, &o) != nil || json.Unmarshal(inner, &i) != nil {
+		return ErrUnusable
+	}
+	ti, err := huella(i)
+	if err != nil {
+		return err
+	}
+	if ti == kid {
+		return nil
+	}
+	if falla == "L6" {
+		return ErrSeal
+	}
+	to, err := huella(o)
+	if err != nil {
+		return err
+	}
+	if to != ti {
+		return ErrSeal
+	}
+	return nil
+}
+
+func check(k *jwk, msg, sig []byte) error {
+	switch {
+	case k.kty == "RSA" && k.alg == "RS256":
+		n, e1 := b64(k.n)
+		e, e2 := b64(k.e)
+		mod, exp := new(big.Int).SetBytes(n), new(big.Int).SetBytes(e)
+		// Exponente impar, de 3 en adelante y que entre en 31 bits, para que valga igual en 32 y 64 bits.
+		if e1 != nil || e2 != nil || mod.BitLen() < 2048 || exp.BitLen() < 2 || exp.BitLen() > 31 || exp.Bit(0) == 0 {
+			return ErrUnusable
+		}
+		d := sha256.Sum256(msg)
+		pub := &rsa.PublicKey{N: mod, E: int(exp.Int64())}
+		if rsa.VerifyPKCS1v15(pub, crypto.SHA256, d[:], sig) != nil {
+			return ErrSig
+		}
+		return nil
+	case k.kty == "AKP" && k.alg == "ML-DSA-65":
+		raw, err := b64(k.pub)
+		if falla == "L16" {
+			raw, err = base64.StdEncoding.DecodeString(k.pub)
+		}
+		if err != nil {
+			return ErrUnusable
+		}
+		pub, err := mldsa.NewPublicKey(mldsa.MLDSA65(), raw)
+		if err != nil {
+			return ErrUnusable
+		}
+		if mldsa.Verify(pub, msg, sig, contexto()) != nil {
+			return ErrSig
+		}
+		return nil
+	}
+	return ErrUnusable
+}

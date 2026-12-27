@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "Nested JWKs: publishing post-quantum keys inside classical keys"
+version: "0.1"
+date-released: 2026-12-27
+authors:
+  - family-names: Martinez
+    given-names: "Fabiana A."
+    affiliation: "VITRIXY OÜ, Tallinn, Estonia"
+    orcid: "https://orcid.org/0009-0002-3280-5383"

@@ -1,0 +1,182 @@
+package mamushka
+
+import (
+	"crypto/mldsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"maps"
+)
+
+func contexto() *mldsa.Options {
+	if falla == "L17" {
+		return &mldsa.Options{Context: "jwt"}
+	}
+	return nil
+}
+
+// primera: el lector abre la primera mamushka que encuentra, sin mirar el número de afuera.
+func primera(o map[string]json.RawMessage, h header) (*jwk, error) {
+	if string(o[Member]) == `"self"` {
+		return keyFrom(o, h)
+	}
+	m, err := object(o[Member])
+	if err != nil {
+		return nil, ErrUnusable
+	}
+	return keyFrom(m, h)
+}
+
+func hondo(v any) int {
+	n := 0
+	switch x := v.(type) {
+	case map[string]any:
+		for _, y := range x {
+			n = max(n, hondo(y))
+		}
+		return n + 1
+	case []any:
+		for _, y := range x {
+			n = max(n, hondo(y))
+		}
+		return n + 1
+	}
+	return 0
+}
+
+// estropear aplica las fallas que ocurren al recibir la lista entera.
+func estropear(doc []byte) ([]byte, error) {
+	no := errors.New("lista rechazada entera: " + falla)
+	var set struct{ Keys []map[string]any }
+	if json.Unmarshal(doc, &set) != nil {
+		return doc, nil
+	}
+	switch falla {
+	case "L4":
+		for _, k := range set.Keys {
+			if in, ok := k[Member].(map[string]any); ok && in["kty"] != "RSA" && in["kty"] != "EC" && in["kty"] != "OKP" {
+				return nil, no
+			}
+		}
+	case "L5":
+		for _, k := range set.Keys {
+			if _, ok := k[Member]; ok {
+				return nil, no
+			}
+		}
+	case "L11", "L12":
+		if len(doc) > map[string]int{"L11": 2000, "L12": 5000}[falla] {
+			return nil, no
+		}
+	case "L13": // lista, claves, clave: tres niveles
+		var v any
+		json.Unmarshal(doc, &v)
+		if hondo(v) > 3 {
+			return nil, no
+		}
+	case "L14":
+		for _, k := range set.Keys {
+			in, _ := k[Member].(map[string]any)
+			for _, m := range []map[string]any{k, in} {
+				for _, v := range m {
+					if s, ok := v.(string); ok && len(s) > 2048 {
+						return nil, no
+					}
+				}
+			}
+		}
+	case "L18":
+		for _, k := range set.Keys {
+			delete(k, Member)
+		}
+		return json.Marshal(map[string]any{"keys": set.Keys})
+	case "E10": // lector que toma dos entradas con la misma clave de afuera como una sola: queda la primera
+		var l []map[string]any
+		visto := map[any]bool{}
+		for _, k := range set.Keys {
+			if !visto[k["n"]] {
+				l = append(l, k)
+			}
+			visto[k["n"]] = true
+		}
+		return json.Marshal(map[string]any{"keys": l})
+	}
+	return doc, nil
+}
+
+// conHuella: este lector entiende la huella como texto.
+var conHuella bool
+
+// huella es la cuenta del lector. Con la falla P2 mete en la cuenta un dato de más, el kid.
+func huella(k map[string]any) (string, error) {
+	t, err := Thumbprint(k)
+	if falla == "P2" && err == nil {
+		b, _ := json.Marshal([]any{k["kid"], t})
+		s := sha256.Sum256(b)
+		return base64.RawURLEncoding.EncodeToString(s[:]), nil
+	}
+	return t, err
+}
+
+// porHuella: la clave de siempre lleva su propia huella; si coincide, vale la de afuera.
+func porHuella(raw json.RawMessage, m map[string]json.RawMessage, in json.RawMessage, h header) (*jwk, error) {
+	var dice string
+	var k map[string]any
+	if json.Unmarshal(in, &dice) != nil || json.Unmarshal(raw, &k) != nil {
+		return nil, ErrUnusable
+	}
+	t, err := huella(k)
+	if err != nil {
+		return nil, err
+	}
+	if t != dice || falla == "L6" && t != h.kid {
+		return nil, ErrSeal
+	}
+	return keyFrom(m, h)
+}
+
+// conOperacion: este lector completa la clave de adentro a partir de la de afuera.
+var conOperacion bool
+
+// xor combina dos valores; el más corto se completa con ceros al final (o al principio, si alReves).
+func xor(a, b []byte, alReves bool) []byte {
+	r := make([]byte, max(len(a), len(b)))
+	for _, v := range [][]byte{a, b} {
+		d := 0
+		if alReves {
+			d = len(r) - len(v)
+		}
+		for i, c := range v {
+			r[i+d] ^= c
+		}
+	}
+	return r
+}
+
+// resolver arma la clave de adentro: con x hace la operación; sin x y sin valor, toma el de afuera.
+func resolver(fuera, m map[string]json.RawMessage) (map[string]json.RawMessage, json.RawMessage, error) {
+	var kty, n, x string
+	if !texts(fuera, map[string]*string{"n": &n}) || !texts(m, map[string]*string{"kty": &kty, "x": &x}) {
+		return nil, nil, ErrUnusable
+	}
+	m = maps.Clone(m)
+	poner := func(k string, b []byte) { m[k], _ = json.Marshal(base64.RawURLEncoding.EncodeToString(b)) }
+	valor := map[string]string{"RSA": "n", "AKP": "pub"}[kty]
+	if m["x"] != nil {
+		a, e1 := b64(n)
+		b, e2 := b64(x)
+		if e1 != nil || e2 != nil || valor == "" {
+			return nil, nil, ErrUnusable
+		}
+		poner(valor, xor(a, b, falla == "P4"))
+		delete(m, "x")
+	} else if m[valor] == nil && kty == "RSA" {
+		m["n"] = fuera["n"]
+	}
+	if kty == "RSA" && m["e"] == nil {
+		m["e"] = fuera["e"]
+	}
+	in, err := json.Marshal(m)
+	return m, in, err
+}

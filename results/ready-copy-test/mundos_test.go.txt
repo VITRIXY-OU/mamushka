@@ -1,0 +1,325 @@
+package mamushka
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"math/big"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+type clave struct {
+	k   *rsa.PrivateKey
+	pub M
+}
+
+var fallas = strings.Fields("ninguna L1 L2 L3 L4 L5 L6 L7 L8 L9 L10 L11 L12 L13 L14 L15 L16 L17 L18 L19 L20 L21 E1 E2 E3 E4 E5 E6 E7 E8 E9 E10 P1 P2 P3 P4")
+
+// adentro arma lo que el emisor pone adentro, con su falla si la hay.
+func adentro(k M) any {
+	c := maps.Clone(k)
+	switch falla {
+	case "E1":
+		s := string(doc(k))
+		return s[len(`{"keys":[`) : len(s)-2]
+	case "E2":
+		return nil
+	case "E3":
+		delete(c, "kid")
+	case "E4":
+		for _, f := range []string{"n", "e", "pub", "x"} {
+			if v, ok := c[f].(string); ok {
+				b, _ := b64(v)
+				c[f] = base64.StdEncoding.EncodeToString(b)
+			}
+		}
+	case "E5":
+		c["d"] = "AAAA"
+	case "E6":
+		return con(c, k)
+	case "E7":
+		if v, ok := c["pub"].(string); ok {
+			b, _ := b64(v)
+			c["pub"] = enc(append([]byte{0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0x00}, b...))
+		}
+	}
+	return c
+}
+
+func siempre(mundo string, c, anterior clave) M {
+	switch mundo {
+	case "A":
+		if falla == "E9" && anterior.pub != nil {
+			v := maps.Clone(anterior.pub)
+			v["kid"] = c.pub["kid"]
+			return con(c.pub, v)
+		}
+		return con(c.pub, adentro(c.pub))
+	case "M":
+		return con(c.pub, "self")
+	case "O", "S":
+		if falla == "E9" && anterior.pub != nil {
+			v := reducir(mundo, anterior.pub, anterior.pub)
+			v["kid"] = c.pub["kid"]
+			return con(c.pub, v)
+		}
+		return con(c.pub, adentro(reducir(mundo, c.pub, c.pub)))
+	case "MO":
+		return objeto(c.pub, M{"self": true})
+	case "H", "HO":
+		de := c.pub
+		if falla == "E9" && anterior.pub != nil {
+			de = anterior.pub
+		}
+		x := huellaEmisor(de)
+		if falla == "E4" {
+			b, _ := base64.RawURLEncoding.DecodeString(x)
+			x = base64.StdEncoding.EncodeToString(b)
+		}
+		if falla == "E2" {
+			return con(c.pub, nil)
+		}
+		if mundo == "H" {
+			return con(c.pub, x)
+		}
+		return objeto(c.pub, M{"jkt": x})
+	}
+	return c.pub
+}
+
+// reducir saca de k lo que se puede obtener de la clave de afuera.
+func reducir(mundo string, fuera, k M) M {
+	c := maps.Clone(k)
+	valor := "n"
+	if k["kty"] == "AKP" {
+		valor = "pub"
+	}
+	if mundo == "S" {
+		if valor == "n" {
+			delete(c, "n")
+			delete(c, "e")
+		}
+		return c
+	}
+	a, _ := b64(fuera["n"].(string))
+	b, _ := b64(k[valor].(string))
+	if falla == "E7" && valor == "pub" {
+		b = append([]byte{0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0x00}, b...)
+	}
+	x := xor(a, b, false)
+	if valor == "n" { // da todo cero: alcanza con un byte
+		x = []byte{0}
+		delete(c, "e")
+	}
+	delete(c, valor)
+	c["x"] = enc(x)
+	return c
+}
+
+// objeto pone un objeto adentro; con la falla E1 lo pone como texto.
+func objeto(k, o M) M {
+	if falla == "E1" {
+		b, _ := json.Marshal(o)
+		return con(k, string(b))
+	}
+	return con(k, o)
+}
+
+// huellaEmisor es la cuenta del emisor. Con la falla P3 usa el SHA-256 de la clave entera.
+func huellaEmisor(k M) string {
+	x, _ := Thumbprint(k)
+	if falla == "P3" {
+		b, _ := json.Marshal(k)
+		s := sha256.Sum256(b)
+		x = enc(s[:])
+	}
+	return x
+}
+
+func nueva(t *testing.T, mundo string, repetir M) (*mldsa.PrivateKey, M, string) {
+	q, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := M{"kty": "AKP", "use": "sig", "alg": "ML-DSA-65", "pub": enc(q.PublicKey().Bytes())}
+	id := huellaEmisor(p)
+	p["kid"] = id
+	o, err := Facade(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repetir != nil {
+		o = maps.Clone(repetir)
+		o["kid"] = id
+	}
+	dentro := p
+	if mundo == "O" || mundo == "S" {
+		dentro = reducir(mundo, o, p)
+	}
+	return q, con(o, adentro(dentro)), id
+}
+
+// recorrido devuelve en qué momento se rechaza el primer token bueno.
+func recorrido(t *testing.T, mundo string, siempreAbre bool, ks []clave) (string, string) {
+	h := &reloj{time.Unix(1e9, 0)}
+	lista := []byte{}
+	r := &Reader{Fetch: func() ([]byte, error) { return lista, nil }, Accept: []string{"RS256"}, Open: siempreAbre, Sealed: true,
+		MaxAge: 5 * time.Minute, MinRefetch: 30 * time.Second, now: h.now}
+	pasa := func(momento string, n int) (string, string) {
+		h.t = h.t.Add(time.Minute) // la copia sigue vigente; solo relee si no encuentra
+		for vuelta := range 2 {
+			for _, c := range ks[:n] {
+				if e := r.Verify(rs(t, c.k, c.pub["kid"].(string))); e != nil {
+					return momento, strings.ReplaceAll(e.Error(), "\n", "; ")
+				}
+			}
+			if vuelta == 0 {
+				h.t = h.t.Add(6 * time.Minute) // y otra vez con la copia renovada
+			}
+		}
+		return "", ""
+	}
+	var l []M
+	for _, c := range ks[:3] {
+		l = append(l, siempre(mundo, c, clave{}))
+	}
+	if mundo == "C" {
+		_, e, _ := nueva(t, mundo, nil)
+		l = append(l, e)
+	}
+	lista = doc(l...)
+	if m, e := pasa("antes", 3); m != "" {
+		return m, e
+	}
+	l = append(l, siempre(mundo, ks[3], ks[2])) // recambio normal de una clave clásica
+	lista = doc(l...)
+	if m, e := pasa("antes", 4); m != "" {
+		return m, "recambio normal: " + e
+	}
+	var rep M
+	if falla == "E10" {
+		rep = ks[0].pub
+	}
+	q, e, id := nueva(t, mundo, rep)
+	if rep != nil {
+		l = append([]M{e}, l...)
+	} else if os.Getenv("NUEVA_PRIMERO") != "" {
+		l = append([]M{e}, l...)
+	} else {
+		l = append(l, e)
+	}
+	lista = doc(l...)
+	if m, e := pasa("publicación", 4); m != "" {
+		return m, e
+	}
+	// El pase: pide la nueva y acepta las dos por un plazo.
+	r.Accept, r.Old, r.OldUntil, r.Open = []string{"ML-DSA-65"}, []string{"RS256"}, h.t.Add(time.Hour), true
+	if falla == "E8" {
+		id = "otro-numero"
+	}
+	if e := r.Verify(pq(t, q, id)); e != nil {
+		return "pase", strings.ReplaceAll(e.Error(), "\n", "; ")
+	}
+	if m, e := pasa("pase, con un token de siempre", 4); m != "" {
+		return m, e
+	}
+	return "no aparece", ""
+}
+
+func claves(t *testing.T, n int) []clave {
+	var ks []clave
+	for i := range n {
+		k, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ks = append(ks, clave{k, M{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": fmt.Sprintf("rsa-%d", i+1), "n": enc(k.N.Bytes()), "e": enc(big.NewInt(int64(k.E)).Bytes())}})
+	}
+	return ks
+}
+
+func TestMundos(t *testing.T) {
+	ks := claves(t, 4)
+	defer func() { falla, conHuella, conOperacion = "", false, false }()
+	for _, abre := range []bool{true, false} {
+		fmt.Printf("## abre siempre: %v\nfalla|A copia|M marca|B sin nada|H huella|HO huella en objeto|MO marca en objeto|O operación|S sin repetir\n", abre)
+		for _, falla = range fallas {
+			f := falla
+			var fila, porque []string
+			for _, m := range []string{"A", "M", "B", "H", "HO", "MO", "O", "S"} {
+				conHuella, conOperacion = m == "H", m == "O" || m == "S"
+				a, e := recorrido(t, m, abre, ks)
+				fila = append(fila, a)
+				if e != "" {
+					porque = append(porque, m+": "+e)
+				}
+			}
+			fmt.Println(f + "|" + strings.Join(fila, "|"))
+			if os.Getenv("PORQUE") != "" {
+				fmt.Println("    " + strings.Join(porque, "\n    "))
+			}
+		}
+	}
+}
+
+// La fachada de una clave nueva se cambia de urgencia y el emisor deja adentro lo que había.
+func TestP5(t *testing.T) {
+	defer func() { conOperacion = false }()
+	for _, mundo := range []string{"A", "S", "O"} {
+		conOperacion = mundo != "A"
+		q, e, id := nueva(t, mundo, nil)
+		otra, err := Facade(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range [][]byte{doc(e), doc(con(otra, e[Member]))} {
+			r := &Reader{Fetch: func() ([]byte, error) { return l, nil }, Accept: []string{"ML-DSA-65"}, Open: true, Sealed: true, MaxAge: 5 * time.Minute, MinRefetch: 30 * time.Second}
+			fmt.Println("P5|"+mundo+"|", r.Verify(pq(t, q, id)))
+		}
+	}
+}
+
+// Cuánto pesa cada forma y cuánto se puede comprimir lo de adentro de una clave nueva.
+func TestPesoFormas(t *testing.T) {
+	ks := claves(t, 10)
+	for _, m := range []string{"A", "M", "B", "H", "HO", "MO", "O", "S"} {
+		s := "peso|" + m
+		for _, n := range []int{1, 3, 4, 10} {
+			var l []M
+			for _, k := range ks[:n] {
+				l = append(l, siempre(m, k, clave{}))
+			}
+			s += fmt.Sprintf("|%d claves: %d, comprimida %d", n, len(doc(l...)), gz(doc(l...)))
+		}
+		_, e, _ := nueva(t, m, nil)
+		in, _ := json.Marshal(e[Member])
+		s += fmt.Sprintf("|entrada nueva: %d, lo de adentro %d, comprimido %d", len(doc(e))-11, len(in), gz(in))
+		if c, ok := e[Member].(M); ok {
+			for _, f := range []string{"x", "pub"} {
+				if v, ok := c[f].(string); ok {
+					b, _ := b64(v)
+					s += fmt.Sprintf("|%s: %d bytes, comprimido %d", f, len(b), gz(b))
+				}
+			}
+		}
+		fmt.Println(s)
+	}
+}
+
+func gz(b []byte) int {
+	var w bytes.Buffer
+	g, _ := gzip.NewWriterLevel(&w, 9)
+	g.Write(b)
+	g.Close()
+	return w.Len()
+}

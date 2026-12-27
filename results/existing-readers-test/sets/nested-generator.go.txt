@@ -1,0 +1,44 @@
+package mamushka
+
+import (
+	"encoding/json"
+	"maps"
+	"os"
+	"testing"
+)
+
+// Writes the final form of the proposal for the existing readers.
+func TestWriteFinalForm(t *testing.T) {
+	f := setup(t)
+	c := maps.Clone(setup(t).A)
+	c["kid"] = "rsa-3"
+	n, err := NewEntry(setup(t).Q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks := []M{f.A, f.B, c}
+	list := func(e ...M) []byte {
+		b, err := List(ks, e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	var whole struct{ Keys []M }
+	json.Unmarshal(list(n), &whole)
+	o := os.Getenv("OUT")
+	for name, b := range map[string][]byte{
+		"a_control.json":         doc(ks...),
+		"b1_mezcla_primera.json": list(n),
+		"b2_mezcla_ultima.json":  doc(append([]M{whole.Keys[3]}, whole.Keys[:3]...)...),
+		"c1_aparte_despues.json": doc(append(append([]M{}, ks...), n)...),
+		"c2_aparte_antes.json":   list(),
+		"z_sin_clave.json":       doc(f.B, c),
+		"token_rs256.txt": []byte(firmaRS(t, f, enc([]byte(`{"alg":"RS256","typ":"JWT","kid":"rsa-1"}`))+"."+
+			enc([]byte(`{"iss":"https://issuer.test","aud":"api","sub":"u1","iat":1790000000,"exp":4102444800}`)))),
+	} {
+		if err := os.WriteFile(o+"/"+name, b, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

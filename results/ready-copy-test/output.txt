@@ -1,0 +1,98 @@
+=== RUN   TestMundos
+## abre siempre: true
+falla|A copia|M marca|B sin nada|H huella|HO huella en objeto|MO marca en objeto|O operación|S sin repetir
+ninguna|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+L1|pase|pase|pase|pase|pase|pase|pase|pase
+L2|antes|pase|pase|pase|antes|antes|antes|antes
+L3|antes|pase|pase|pase|antes|antes|antes|antes
+L4|publicación|publicación|publicación|publicación|antes|antes|publicación|publicación
+L5|antes|antes|publicación|antes|antes|antes|antes|antes
+L6|antes|no aparece|no aparece|antes|antes|no aparece|antes|antes
+L7|antes|antes|no aparece|antes|antes|antes|antes|antes
+L8|pase|pase|pase|pase|pase|pase|pase|pase
+L9|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+L10|antes|antes|antes|antes|antes|antes|antes|antes
+L11|antes|publicación|publicación|publicación|publicación|publicación|publicación|publicación
+L12|publicación|no aparece|no aparece|publicación|publicación|no aparece|publicación|publicación
+L13|antes|publicación|publicación|publicación|antes|antes|antes|antes
+L14|publicación|publicación|publicación|publicación|publicación|publicación|publicación|publicación
+L15|pase|pase|pase|pase|pase|pase|pase|pase
+L16|pase|pase|pase|pase|pase|pase|pase|pase
+L17|pase|pase|pase|pase|pase|pase|pase|pase
+L18|pase|pase|pase|pase|pase|pase|pase|pase
+L19|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+L20|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+L21|no aparece|antes|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+E1|antes|pase|pase|pase|antes|antes|antes|antes
+E2|antes|pase|pase|antes|antes|pase|antes|antes
+E3|antes|pase|pase|pase|pase|pase|antes|antes
+E4|antes|pase|pase|antes|antes|pase|antes|pase
+E5|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+E6|antes|pase|pase|pase|pase|pase|antes|antes
+E7|pase|pase|pase|pase|pase|pase|pase|pase
+E8|pase|pase|pase|pase|pase|pase|pase|pase
+E9|antes|no aparece|no aparece|antes|antes|no aparece|no aparece|no aparece
+E10|publicación|publicación|publicación|publicación|publicación|publicación|publicación|publicación
+P1|no aparece|no aparece|no aparece|antes|antes|antes|antes|antes
+P2|pase|pase|pase|antes|antes|pase|pase|pase
+P3|pase|pase|pase|antes|antes|pase|pase|pase
+P4|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|pase|no aparece
+## abre siempre: false
+falla|A copia|M marca|B sin nada|H huella|HO huella en objeto|MO marca en objeto|O operación|S sin repetir
+ninguna|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+L1|pase|pase|pase|pase|pase|pase|pase|pase
+L2|pase|pase|pase|pase|pase|pase|pase|pase
+L3|pase|pase|pase|pase|pase|pase|pase|pase
+L4|publicación|publicación|publicación|publicación|antes|antes|publicación|publicación
+L5|antes|antes|publicación|antes|antes|antes|antes|antes
+L6|pase, con un token de siempre|no aparece|no aparece|pase, con un token de siempre|pase, con un token de siempre|no aparece|pase, con un token de siempre|pase, con un token de siempre
+L7|pase|pase|no aparece|pase|pase|pase|pase|pase
+L8|pase|pase|pase|pase|pase|pase|pase|pase
+L9|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+L10|antes|antes|antes|antes|antes|antes|antes|antes
+L11|antes|publicación|publicación|publicación|publicación|publicación|publicación|publicación
+L12|publicación|no aparece|no aparece|publicación|publicación|no aparece|publicación|publicación
+L13|antes|publicación|publicación|publicación|antes|antes|antes|antes
+L14|publicación|publicación|publicación|publicación|publicación|publicación|publicación|publicación
+L15|pase|pase|pase|pase|pase|pase|pase|pase
+L16|pase|pase|pase|pase|pase|pase|pase|pase
+L17|pase|pase|pase|pase|pase|pase|pase|pase
+L18|pase|pase|pase|pase|pase|pase|pase|pase
+L19|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+L20|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+L21|no aparece|pase, con un token de siempre|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+E1|pase|pase|pase|pase|pase|pase|pase|pase
+E2|pase|pase|pase|pase|pase|pase|pase|pase
+E3|pase|pase|pase|pase|pase|pase|pase|pase
+E4|pase|pase|pase|pase|pase|pase|pase|pase
+E5|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece
+E6|pase|pase|pase|pase|pase|pase|pase|pase
+E7|pase|pase|pase|pase|pase|pase|pase|pase
+E8|pase|pase|pase|pase|pase|pase|pase|pase
+E9|pase, con un token de siempre|no aparece|no aparece|pase, con un token de siempre|pase, con un token de siempre|no aparece|no aparece|no aparece
+E10|publicación|publicación|publicación|publicación|publicación|publicación|publicación|publicación
+P1|no aparece|no aparece|no aparece|pase, con un token de siempre|pase, con un token de siempre|pase, con un token de siempre|pase|pase, con un token de siempre
+P2|pase|pase|pase|pase|pase|pase|pase|pase
+P3|pase|pase|pase|pase|pase|pase|pase|pase
+P4|no aparece|no aparece|no aparece|no aparece|no aparece|no aparece|pase|no aparece
+--- PASS: TestMundos (33.40s)
+=== RUN   TestP5
+P5|A| <nil>
+P5|A| <nil>
+P5|S| <nil>
+P5|S| <nil>
+P5|O| <nil>
+P5|O| el número no corresponde a la clave de adentro
+--- PASS: TestP5 (0.25s)
+=== RUN   TestPesoFormas
+peso|A|1 claves: 848, comprimida 397|3 claves: 2524, comprimida 948|4 claves: 3362, comprimida 1219|10 claves: 8392, comprimida 2848|entrada nueva: 3169, lo de adentro 2707, comprimido 2092|pub: 1952 bytes, comprimido 1977
+peso|M|1 claves: 441, comprimida 389|3 claves: 1303, comprimida 927|4 claves: 1734, comprimida 1190|10 claves: 4321, comprimida 2772|entrada nueva: 3169, lo de adentro 2707, comprimido 2092|pub: 1952 bytes, comprimido 1977
+peso|B|1 claves: 424, comprimida 377|3 claves: 1252, comprimida 916|4 claves: 1666, comprimida 1178|10 claves: 4151, comprimida 2756|entrada nueva: 3169, lo de adentro 2707, comprimido 2096|pub: 1952 bytes, comprimido 1977
+peso|H|1 claves: 480, comprimida 419|3 claves: 1420, comprimida 1025|4 claves: 1890, comprimida 1324|10 claves: 4711, comprimida 3116|entrada nueva: 3169, lo de adentro 2707, comprimido 2093|pub: 1952 bytes, comprimido 1977
+peso|HO|1 claves: 488, comprimida 425|3 claves: 1444, comprimida 1034|4 claves: 1922, comprimida 1331|10 claves: 4791, comprimida 3124|entrada nueva: 3169, lo de adentro 2707, comprimido 2093|pub: 1952 bytes, comprimido 1977
+peso|MO|1 claves: 448, comprimida 394|3 claves: 1324, comprimida 934|4 claves: 1762, comprimida 1199|10 claves: 4391, comprimida 2778|entrada nueva: 3169, lo de adentro 2707, comprimido 2093|pub: 1952 bytes, comprimido 1977
+peso|O|1 claves: 497, comprimida 399|3 claves: 1471, comprimida 943|4 claves: 1958, comprimida 1210|10 claves: 4882, comprimida 2815|entrada nueva: 3167, lo de adentro 2705, comprimido 2092|x: 1952 bytes, comprimido 1977
+peso|S|1 claves: 488, comprimida 392|3 claves: 1444, comprimida 934|4 claves: 1922, comprimida 1201|10 claves: 4792, comprimida 2800|entrada nueva: 3169, lo de adentro 2707, comprimido 2092|pub: 1952 bytes, comprimido 1977
+--- PASS: TestPesoFormas (0.87s)
+PASS
+ok  	vitrixy.eu/mamushka	34.525s

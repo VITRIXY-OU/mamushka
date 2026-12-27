@@ -1,0 +1,61 @@
+reader,id,failure,full_copy,nothing,short_mark,light_form,combined_with_outer_key,thumbprint
+always opens the entry,L1,Reader looks for a misspelled member name and goes on with the outer key,switch day,switch day,switch day,switch day,switch day,switch day
+always opens the entry,L2,Reader expects the inner key as a string,before the first new key,switch day,switch day,before the first new key,before the first new key,switch day
+always opens the entry,L3,Reader expects a list inside,before the first new key,switch day,switch day,before the first new key,before the first new key,switch day
+always opens the entry,L4,Reader interprets the whole set and rejects it if an inner type is unknown,publication day,publication day,publication day,publication day,publication day,publication day
+always opens the entry,L5,Reader rejects the whole set if a key has an unknown member,before the first new key,publication day,before the first new key,before the first new key,before the first new key,before the first new key
+always opens the entry,L6,Reader checks the seal without the exception for existing keys,before the first new key,not seen,not seen,before the first new key,before the first new key,before the first new key
+always opens the entry,L7,Reader always opens the first entry of the set,before the first new key,not seen,before the first new key,before the first new key,before the first new key,before the first new key
+always opens the entry,L8,Reader takes the algorithm from the outer key,switch day,switch day,switch day,switch day,switch day,switch day
+always opens the entry,L9,Reader falls back to the outer key if it does not understand the inner one,not seen,not seen,not seen,not seen,not seen,not seen
+always opens the entry,L10,Reader does not download again when a key is missing,before the first new key,before the first new key,before the first new key,before the first new key,before the first new key,before the first new key
+always opens the entry,L11,"Download limit of 2,000 bytes",before the first new key,publication day,publication day,publication day,publication day,publication day
+always opens the entry,L12,"Download limit of 5,000 bytes",publication day,not seen,not seen,publication day,publication day,publication day
+always opens the entry,L13,JSON depth limit that does not allow for the inner key,before the first new key,publication day,publication day,before the first new key,before the first new key,publication day
+always opens the entry,L14,"Limit of 2,048 characters per value",publication day,publication day,publication day,publication day,publication day,publication day
+always opens the entry,L15,Reader requires the same key type outside and inside,switch day,switch day,switch day,switch day,switch day,switch day
+always opens the entry,L16,Reader decodes the ML-DSA key with the wrong base64,switch day,switch day,switch day,switch day,switch day,switch day
+always opens the entry,L17,Reader verifies ML-DSA with a wrong context,switch day,switch day,switch day,switch day,switch day,switch day
+always opens the entry,L18,An intermediary removes members it does not know,switch day,switch day,switch day,switch day,switch day,switch day
+always opens the entry,L19,Reader accepts the outer key of a new entry during the switch,not seen,not seen,not seen,not seen,not seen,not seen
+always opens the entry,L20,The saved copy never expires,not seen,not seen,not seen,not seen,not seen,not seen
+always opens the entry,E1,Issuer writes the inner key as a string,before the first new key,switch day,switch day,before the first new key,before the first new key,switch day
+always opens the entry,E2,Issuer writes null,before the first new key,switch day,switch day,before the first new key,before the first new key,before the first new key
+always opens the entry,E3,Inner key without a kid,before the first new key,switch day,switch day,before the first new key,before the first new key,switch day
+always opens the entry,E4,Inner values in standard base64,before the first new key,switch day,switch day,switch day,before the first new key,before the first new key
+always opens the entry,E5,Issuer publishes the private part inside,not seen,not seen,not seen,not seen,not seen,not seen
+always opens the entry,E6,Issuer nests one entry inside another,before the first new key,switch day,switch day,before the first new key,before the first new key,switch day
+always opens the entry,E7,ML-DSA key in another format,switch day,switch day,switch day,switch day,switch day,switch day
+always opens the entry,E8,Issuer signs with the new key and puts another kid in the token,switch day,switch day,switch day,switch day,switch day,switch day
+always opens the entry,E9,Issuer leaves the copy of the previous key when replacing an existing one,before the first new key,not seen,not seen,not seen,not seen,before the first new key
+always opens the entry,E10,"Issuer repeats a classical key outside a new one, with a reader that merges both",publication day,publication day,publication day,publication day,publication day,publication day
+opens only after the client asks,L1,Reader looks for a misspelled member name and goes on with the outer key,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,L2,Reader expects the inner key as a string,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,L3,Reader expects a list inside,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,L4,Reader interprets the whole set and rejects it if an inner type is unknown,publication day,publication day,publication day,publication day,publication day,publication day
+opens only after the client asks,L5,Reader rejects the whole set if a key has an unknown member,before the first new key,publication day,before the first new key,before the first new key,before the first new key,before the first new key
+opens only after the client asks,L6,Reader checks the seal without the exception for existing keys,switch day,not seen,not seen,switch day,switch day,switch day
+opens only after the client asks,L7,Reader always opens the first entry of the set,switch day,not seen,switch day,switch day,switch day,switch day
+opens only after the client asks,L8,Reader takes the algorithm from the outer key,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,L9,Reader falls back to the outer key if it does not understand the inner one,not seen,not seen,not seen,not seen,not seen,not seen
+opens only after the client asks,L10,Reader does not download again when a key is missing,before the first new key,before the first new key,before the first new key,before the first new key,before the first new key,before the first new key
+opens only after the client asks,L11,"Download limit of 2,000 bytes",before the first new key,publication day,publication day,publication day,publication day,publication day
+opens only after the client asks,L12,"Download limit of 5,000 bytes",publication day,not seen,not seen,publication day,publication day,publication day
+opens only after the client asks,L13,JSON depth limit that does not allow for the inner key,before the first new key,publication day,publication day,before the first new key,before the first new key,publication day
+opens only after the client asks,L14,"Limit of 2,048 characters per value",publication day,publication day,publication day,publication day,publication day,publication day
+opens only after the client asks,L15,Reader requires the same key type outside and inside,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,L16,Reader decodes the ML-DSA key with the wrong base64,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,L17,Reader verifies ML-DSA with a wrong context,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,L18,An intermediary removes members it does not know,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,L19,Reader accepts the outer key of a new entry during the switch,not seen,not seen,not seen,not seen,not seen,not seen
+opens only after the client asks,L20,The saved copy never expires,not seen,not seen,not seen,not seen,not seen,not seen
+opens only after the client asks,E1,Issuer writes the inner key as a string,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,E2,Issuer writes null,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,E3,Inner key without a kid,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,E4,Inner values in standard base64,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,E5,Issuer publishes the private part inside,not seen,not seen,not seen,not seen,not seen,not seen
+opens only after the client asks,E6,Issuer nests one entry inside another,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,E7,ML-DSA key in another format,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,E8,Issuer signs with the new key and puts another kid in the token,switch day,switch day,switch day,switch day,switch day,switch day
+opens only after the client asks,E9,Issuer leaves the copy of the previous key when replacing an existing one,switch day,not seen,not seen,not seen,not seen,switch day
+opens only after the client asks,E10,"Issuer repeats a classical key outside a new one, with a reader that merges both",publication day,publication day,publication day,publication day,publication day,publication day

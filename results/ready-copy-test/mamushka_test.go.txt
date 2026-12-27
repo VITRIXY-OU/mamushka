@@ -1,0 +1,704 @@
+package mamushka
+
+import (
+	"context"
+	"crypto"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"maps"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type M = map[string]any
+
+func enc(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+type fixture struct {
+	r1, r2 *rsa.PrivateKey
+	q2     *mldsa.PrivateKey
+	A, B   M // claves clásicas: rsa-1 no cambia, rsa-2 cambia
+	Q      M // clave nueva de rsa-2
+}
+
+func setup(t *testing.T) fixture {
+	t.Helper()
+	r1, e1 := rsa.GenerateKey(rand.Reader, 2048)
+	r2, e2 := rsa.GenerateKey(rand.Reader, 2048)
+	q2, e3 := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err := errors.Join(e1, e2, e3); err != nil {
+		t.Fatal(err)
+	}
+	pub := func(k *rsa.PrivateKey, kid string) M {
+		return M{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid, "n": enc(k.N.Bytes()), "e": enc(big.NewInt(int64(k.E)).Bytes())}
+	}
+	return fixture{r1, r2, q2, pub(r1, "rsa-1"), pub(r2, "rsa-2"),
+		M{"kty": "AKP", "use": "sig", "alg": "ML-DSA-65", "kid": "rsa-2", "pub": enc(q2.PublicKey().Bytes())}}
+}
+
+func wrap(t *testing.T, o, c M) M {
+	t.Helper()
+	w, err := Wrap(o, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// con arma una entrada sin los controles de Wrap, para probar listas mal hechas.
+func con(o M, in any) M {
+	r := M{}
+	for k, v := range o {
+		r[k] = v
+	}
+	r[Member] = in
+	return r
+}
+
+func doc(keys ...M) []byte { b, _ := json.Marshal(M{"keys": keys}); return b }
+
+func input(alg, kid string) string {
+	return enc([]byte(`{"alg":"`+alg+`","kid":"`+kid+`"}`)) + "." + enc([]byte(`{"sub":"u1"}`))
+}
+
+func rs(t *testing.T, k *rsa.PrivateKey, kid string) string {
+	m := input("RS256", kid)
+	d := sha256.Sum256([]byte(m))
+	s, err := rsa.SignPKCS1v15(rand.Reader, k, crypto.SHA256, d[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m + "." + enc(s)
+}
+
+func pq(t *testing.T, k *mldsa.PrivateKey, kid string) string {
+	m := input("ML-DSA-65", kid)
+	s, err := k.Sign(rand.Reader, []byte(m), &mldsa.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m + "." + enc(s)
+}
+
+// fuente devuelve los documentos en orden y repite el último.
+func fuente(n *int, docs ...[]byte) func() ([]byte, error) {
+	return func() ([]byte, error) { d := docs[min(*n, len(docs)-1)]; *n++; return d, nil }
+}
+
+func TestLector(t *testing.T) {
+	f := setup(t)
+	lista := doc(wrap(t, f.A, f.A), wrap(t, f.B, f.Q))
+	raro := doc(wrap(t, f.A, f.A), wrap(t, f.B, M{"kty": "ZZZ", "alg": "ML-DSA-65", "kid": "rsa-2", "pub": M{"x": 1}}))
+	antes := doc(f.A, f.B)
+	otroKid := con(f.B, M{"kty": "AKP", "alg": "ML-DSA-65", "kid": "otro", "pub": f.Q["pub"]})
+	viejo, nuevo, ambos := []string{"RS256"}, []string{"ML-DSA-65"}, []string{"RS256", "ML-DSA-65"}
+
+	for _, c := range []struct {
+		nombre string
+		token  string
+		accept []string
+		open   bool
+		docs   [][]byte
+		want   error
+	}{
+		{"no pidió la nueva: clave sin cambiar", rs(t, f.r1, "rsa-1"), viejo, false, [][]byte{lista}, nil},
+		{"no pidió la nueva: clave que cambió, firmada con la vieja", rs(t, f.r2, "rsa-2"), viejo, false, [][]byte{lista}, nil},
+		{"no pidió la nueva: token nuevo", pq(t, f.q2, "rsa-2"), viejo, false, [][]byte{lista}, ErrAlg},
+		{"pidió la nueva: token nuevo", pq(t, f.q2, "rsa-2"), nuevo, true, [][]byte{lista}, nil},
+		{"pidió la nueva: firmado con la vieja de la que cambió", rs(t, f.r2, "rsa-2"), nuevo, true, [][]byte{lista}, ErrAlg},
+		{"pidió la nueva: firmado con otra vieja sin cambiar", rs(t, f.r1, "rsa-1"), nuevo, true, [][]byte{lista}, ErrAlg},
+		{"abre pero acepta los dos: la vieja de la que cambió", rs(t, f.r2, "rsa-2"), ambos, true, [][]byte{lista}, ErrMismatch},
+		{"abre pero acepta los dos: vieja sin cambiar (agujero conocido)", rs(t, f.r1, "rsa-1"), ambos, true, [][]byte{lista}, nil},
+		{"tipo desconocido adentro: esa clave", pq(t, f.q2, "rsa-2"), nuevo, true, [][]byte{raro}, ErrUnusable},
+		{"tipo desconocido adentro: la de al lado", rs(t, f.r1, "rsa-1"), ambos, true, [][]byte{raro}, nil},
+		{"copia vieja: relee y encuentra la nueva", pq(t, f.q2, "rsa-2"), nuevo, true, [][]byte{antes, lista}, nil},
+		{"copia vieja: firmado con la vieja, no pasa", rs(t, f.r2, "rsa-2"), nuevo, true, [][]byte{antes, lista}, ErrAlg},
+		{"firma de otra clave", pq(t, setup(t).q2, "rsa-2"), nuevo, true, [][]byte{lista}, ErrSig},
+		{"adentro hay otro kid", pq(t, f.q2, "rsa-2"), nuevo, true, [][]byte{doc(otroKid)}, ErrUnusable},
+		{"lista de siempre, sin nada adentro: token viejo, no pasa", rs(t, f.r2, "rsa-2"), nuevo, true, [][]byte{antes}, ErrAlg},
+		{"lista de siempre, sin nada adentro: token nuevo, no pasa", pq(t, f.q2, "rsa-2"), nuevo, true, [][]byte{antes}, ErrMismatch},
+		{"clave de siempre, sin nada adentro, y el cliente acepta su algoritmo", rs(t, f.r1, "rsa-1"), ambos, true, [][]byte{antes}, nil},
+		{"adentro dice nulo", pq(t, f.q2, "rsa-2"), nuevo, true, [][]byte{doc(con(f.B, nil))}, ErrUnusable},
+		{"adentro hay un texto", pq(t, f.q2, "rsa-2"), nuevo, true, [][]byte{doc(con(f.B, "hola"))}, ErrUnusable},
+		{"una mamushka dentro de otra", pq(t, f.q2, "rsa-2"), nuevo, true, [][]byte{doc(con(f.B, con(f.Q, f.Q)))}, ErrUnusable},
+		{"kid repetido", rs(t, f.r1, "rsa-1"), viejo, false, [][]byte{doc(f.A, f.A)}, ErrUnusable},
+	} {
+		t.Run(c.nombre, func(t *testing.T) {
+			n := 0
+			r := &Reader{Fetch: fuente(&n, c.docs...), Accept: c.accept, Open: c.open, MaxAge: time.Hour, MinRefetch: time.Minute}
+			if got := r.Verify(c.token); !errors.Is(got, c.want) {
+				t.Fatalf("dio %v, se esperaba %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestNoDescargaSinFin(t *testing.T) {
+	f := setup(t)
+	n := 0
+	r := &Reader{Fetch: fuente(&n, doc(f.A)), Accept: []string{"RS256"}, MaxAge: 2 * time.Hour, MinRefetch: time.Hour}
+	for range 50 {
+		if err := r.Verify(rs(t, f.r2, "no-existe")); !errors.Is(err, ErrNoKey) {
+			t.Fatal(err)
+		}
+	}
+	if n != 2 {
+		t.Fatalf("%d descargas, se esperaban 2", n)
+	}
+}
+
+func TestWrapRechaza(t *testing.T) {
+	const rsa = "RSA"
+	for n, c := range map[string][2]M{
+		"privada afuera":    {{"kty": rsa, "kid": "a", "d": "x"}, {"kid": "a"}},
+		"privada adentro":   {{"kty": rsa, "kid": "a"}, {"kid": "a", "priv": "x"}},
+		"sin kid":           {{"kty": rsa}, {"kty": rsa}},
+		"kid vacío":         {{"kty": rsa, "kid": ""}, {"kid": ""}},
+		"kid distinto":      {{"kty": rsa, "kid": "a"}, {"kid": "b"}},
+		"nada adentro":      {{"kty": rsa, "kid": "a"}, nil},
+		"dos niveles":       {{"kty": rsa, "kid": "a"}, {"kid": "a", Member: M{}}},
+		"afuera no clásica": {{"kty": "AKP", "kid": "a"}, {"kty": "AKP", "kid": "a"}},
+	} {
+		if _, err := Wrap(c[0], c[1]); err == nil {
+			t.Errorf("%s: la aceptó", n)
+		}
+	}
+}
+
+// reloj es una hora que la prueba mueve a mano.
+type reloj struct{ t time.Time }
+
+func (r *reloj) now() time.Time { return r.t }
+
+func quiere(t *testing.T, que string, got, want error) {
+	t.Helper()
+	if !errors.Is(got, want) {
+		t.Fatalf("%s: dio %v, se esperaba %v", que, got, want)
+	}
+}
+
+// Una clave nueva reemplaza a otra clave nueva: entrada nueva, con otro kid y otra clave clásica afuera.
+func TestCambioDeUnaNuevaPorOtra(t *testing.T) {
+	f, g := setup(t), setup(t)
+	otra := func(k M) M { k["kid"] = "rsa-3"; return k }
+	entrada := wrap(t, otra(g.B), otra(g.Q))
+	antes := doc(wrap(t, f.B, f.Q))
+	durante := doc(wrap(t, f.B, f.Q), entrada)
+	despues := doc(wrap(t, f.B, f.B), entrada) // vencidos los tokens, la de antes vuelve a llevar la suya
+	a, b := pq(t, f.q2, "rsa-2"), pq(t, g.q2, "rsa-3")
+
+	n, h := 0, &reloj{time.Unix(1e9, 0)}
+	r := &Reader{Fetch: fuente(&n, antes, durante, despues), Accept: []string{"ML-DSA-65"}, Open: true, MaxAge: time.Hour, MinRefetch: time.Minute, now: h.now}
+	quiere(t, "antes, la anterior", r.Verify(a), nil)
+	quiere(t, "durante, la nueva", r.Verify(b), nil)
+	quiere(t, "durante, la anterior", r.Verify(a), nil)
+	h.t = h.t.Add(time.Hour)
+	quiere(t, "después, la nueva", r.Verify(b), nil)
+	quiere(t, "después, la anterior", r.Verify(a), ErrMismatch)
+
+	viejo := &Reader{Fetch: fuente(new(int), despues), Accept: []string{"RS256"}, MaxAge: time.Hour, MinRefetch: time.Minute}
+	quiere(t, "el que no se pasó", viejo.Verify(rs(t, f.r2, "rsa-2")), nil)
+}
+
+func TestCopiaVence(t *testing.T) {
+	f := setup(t)
+	n, h := 0, &reloj{time.Unix(1e9, 0)}
+	r := &Reader{Fetch: fuente(&n, doc(wrap(t, f.B, f.Q)), doc(wrap(t, f.A, f.A))), Accept: []string{"ML-DSA-65"}, Open: true, MaxAge: time.Hour, MinRefetch: time.Minute, now: h.now}
+	tok := pq(t, f.q2, "rsa-2")
+	quiere(t, "copia nueva", r.Verify(tok), nil)
+	h.t = h.t.Add(59 * time.Minute)
+	quiere(t, "copia vigente", r.Verify(tok), nil)
+	if n != 1 {
+		t.Fatalf("%d descargas, se esperaba 1", n)
+	}
+	h.t = h.t.Add(24 * time.Hour) // un día sin usarla
+	quiere(t, "clave retirada", r.Verify(tok), ErrNoKey)
+	if (&Reader{Accept: []string{"ML-DSA-65"}}).Verify(tok) == nil {
+		t.Fatal("aceptó sin edad máxima")
+	}
+}
+
+func TestServidorCaido(t *testing.T) {
+	f := setup(t)
+	caido := errors.New("caído")
+	n, anda, h := 0, false, &reloj{time.Unix(1e9, 0)}
+	r := &Reader{Fetch: func() ([]byte, error) {
+		n++
+		if !anda {
+			return nil, caido
+		}
+		return doc(f.A), nil
+	}, Accept: []string{"RS256"}, MaxAge: time.Hour, MinRefetch: time.Minute, now: h.now}
+	tok := rs(t, f.r1, "rsa-1")
+	quiere(t, "primer intento", r.Verify(tok), caido)
+	for range 20 {
+		quiere(t, "en espera", r.Verify(tok), ErrStale)
+	}
+	if n != 1 {
+		t.Fatalf("%d descargas, se esperaba 1", n)
+	}
+	anda = true
+	h.t = h.t.Add(retryExpired)
+	quiere(t, "volvió", r.Verify(tok), nil)
+	anda = false
+	h.t = h.t.Add(time.Hour)
+	quiere(t, "copia vencida y servidor caído", r.Verify(tok), caido)
+}
+
+// El pase: hasta la fecha acordada valen las dos firmas; después, solo la nueva.
+func TestPase(t *testing.T) {
+	f := setup(t)
+	h := &reloj{time.Unix(1e9, 0)}
+	r := &Reader{Fetch: fuente(new(int), doc(wrap(t, f.A, f.A), wrap(t, f.B, f.Q))), Accept: []string{"ML-DSA-65"}, Open: true,
+		Old: []string{"RS256"}, OldUntil: h.t.Add(time.Hour), MaxAge: 24 * time.Hour, MinRefetch: time.Minute, now: h.now}
+	vieja, nueva := rs(t, f.r1, "rsa-1"), pq(t, f.q2, "rsa-2")
+	quiere(t, "durante, vieja", r.Verify(vieja), nil)
+	quiere(t, "durante, nueva", r.Verify(nueva), nil)
+	h.t = h.t.Add(time.Hour)
+	quiere(t, "después, vieja", r.Verify(vieja), ErrAlg)
+	quiere(t, "después, nueva", r.Verify(nueva), nil)
+}
+
+func TestHTTPFetch(t *testing.T) {
+	f := setup(t)
+	colgado := make(chan struct{})
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.URL.Path == "/colgado" {
+			<-colgado
+			return
+		}
+		// Hace de copia intermedia: guarda la lista vieja y solo va al original si se lo piden.
+		if q.Header.Get("Cache-Control") == "no-cache" {
+			w.Write(doc(wrap(t, f.B, f.Q)))
+			return
+		}
+		w.Write(doc(wrap(t, f.B, f.B)))
+	}))
+	defer s.Close()
+	defer close(colgado)
+	r := &Reader{Fetch: HTTPFetch(s.Client(), s.URL, 50000, 5*time.Second), Accept: []string{"ML-DSA-65"}, Open: true, MaxAge: time.Hour, MinRefetch: time.Minute}
+	quiere(t, "pide revalidar", r.Verify(pq(t, f.q2, "rsa-2")), nil)
+	if _, err := HTTPFetch(s.Client(), s.URL, 10, 5*time.Second)(); err == nil {
+		t.Fatal("aceptó una lista más grande que el máximo")
+	}
+	if _, err := HTTPFetch(s.Client(), "http://127.0.0.1", 10, time.Second)(); err == nil {
+		t.Fatal("aceptó una dirección sin HTTPS")
+	}
+	_, err := HTTPFetch(s.Client(), s.URL+"/colgado", 10, 50*time.Millisecond)()
+	quiere(t, "servidor colgado", err, context.DeadlineExceeded)
+}
+
+func TestExponenteRSA(t *testing.T) {
+	f := setup(t)
+	for _, e := range []string{"", "AQ", "Ag", "AQAA", "_____w", "gAAAAQ"} { // vacío, 1, 2, 65536, 2^32-1, 2^31+1
+		k := M{}
+		for a, v := range f.A {
+			k[a] = v
+		}
+		k["e"] = e
+		r := &Reader{Fetch: fuente(new(int), doc(k)), Accept: []string{"RS256"}, MaxAge: time.Hour, MinRefetch: time.Minute}
+		quiere(t, "e="+e, r.Verify(rs(t, f.r1, "rsa-1")), ErrUnusable)
+	}
+}
+
+// Muchas verificaciones a la vez con una red lenta: comparten una sola descarga.
+func TestRedLenta(t *testing.T) {
+	f := setup(t)
+	const demora = 200 * time.Millisecond
+	var n atomic.Int32
+	r := &Reader{Fetch: func() ([]byte, error) { n.Add(1); time.Sleep(demora); return doc(f.A), nil },
+		Accept: []string{"RS256"}, MaxAge: time.Hour, MinRefetch: time.Minute}
+	bueno, falso := rs(t, f.r1, "rsa-1"), rs(t, f.r1, "no-existe")
+	todos := func(tok string, want error) time.Duration {
+		var wg sync.WaitGroup
+		t0 := time.Now()
+		for range 50 {
+			wg.Go(func() {
+				if err := r.Verify(tok); !errors.Is(err, want) {
+					t.Errorf("dio %v, se esperaba %v", err, want)
+				}
+			})
+		}
+		wg.Wait()
+		return time.Since(t0)
+	}
+	if d := todos(bueno, nil); d > 5*demora || n.Load() != 1 {
+		t.Fatalf("copia vacía: %v, %d descargas", d, n.Load())
+	}
+	// Mientras un token falso provoca una relectura, los buenos no esperan.
+	var wg sync.WaitGroup
+	wg.Go(func() { r.Verify(falso) })
+	for n.Load() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	if d := todos(bueno, nil); d > demora/2 {
+		t.Errorf("los tokens buenos esperaron %v", d)
+	}
+	wg.Wait()
+	if d := todos(falso, ErrNoKey); d > demora || n.Load() != 2 {
+		t.Fatalf("tokens falsos: %v, %d descargas", d, n.Load())
+	}
+}
+
+func TestEncabezadoYUso(t *testing.T) {
+	f := setup(t)
+	firma := func(h string) string {
+		m := enc([]byte(h)) + "." + enc([]byte(`{"sub":"u1"}`))
+		d := sha256.Sum256([]byte(m))
+		s, err := rsa.SignPKCS1v15(rand.Reader, f.r1, crypto.SHA256, d[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m + "." + enc(s)
+	}
+	cambia := func(name string, v any) M { r := maps.Clone(f.A); r[name] = v; return r }
+	normal := `{"alg":"RS256","kid":"rsa-1"}`
+	for _, c := range []struct {
+		nombre, h string
+		clave     M
+		want      error
+	}{
+		{"normal", normal, f.A, nil},
+		{"ALG en mayúscula", `{"ALG":"RS256","kid":"rsa-1"}`, f.A, ErrAlg},
+		{"ALG además de alg", `{"alg":"none","ALG":"RS256","kid":"rsa-1"}`, f.A, ErrAlg},
+		{"KID en mayúscula", `{"alg":"RS256","KID":"rsa-1"}`, f.A, ErrFormat},
+		{"extensión obligatoria desconocida", `{"alg":"RS256","kid":"rsa-1","crit":["x"],"x":1}`, f.A, ErrCrit},
+		{"clave para cifrar", normal, cambia("use", "enc"), ErrUnusable},
+		{"clave sin verify", normal, cambia("key_ops", []string{"encrypt"}), ErrUnusable},
+		{"clave con verify", normal, cambia("key_ops", []string{"verify"}), nil},
+		{"kty dañado", normal, cambia("kty", 7), ErrUnusable},
+	} {
+		r := &Reader{Fetch: fuente(new(int), doc(c.clave)), Accept: []string{"RS256"}, MaxAge: time.Hour, MinRefetch: time.Minute}
+		quiere(t, c.nombre, r.Verify(firma(c.h)), c.want)
+	}
+}
+
+func TestAvisaSiNoPudoRenovar(t *testing.T) {
+	f := setup(t)
+	caido := errors.New("caído")
+	n := 0
+	r := &Reader{Fetch: func() ([]byte, error) {
+		if n++; n > 1 {
+			return nil, caido
+		}
+		return doc(f.A), nil
+	}, Accept: []string{"RS256"}, MaxAge: time.Hour, MinRefetch: time.Minute}
+	err := r.Verify(rs(t, f.r1, "no-existe"))
+	quiere(t, "la clave no está", err, ErrNoKey)
+	quiere(t, "y la lista no se pudo renovar", err, caido)
+	if (&Reader{Fetch: r.Fetch, Accept: r.Accept, MaxAge: time.Hour}).Verify(rs(t, f.r1, "rsa-1")) == nil {
+		t.Fatal("aceptó sin espera mínima")
+	}
+}
+
+// Ejemplo de la sección 3.1 de la RFC 7638.
+func TestHuellaDeLaNorma(t *testing.T) {
+	got, err := Thumbprint(M{"kty": "RSA", "e": "AQAB", "alg": "RS256", "kid": "2011-04-29",
+		"n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw"})
+	if err != nil || got != "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs" {
+		t.Fatal(got, err)
+	}
+}
+
+// Variante con sello: también el primer cambio estrena entrada, y el número sale de la clave de adentro.
+func TestSello(t *testing.T) {
+	f, g, x := setup(t), setup(t), setup(t)
+	sella := func(o, c M) (M, string) {
+		w, err := WrapSealed(o, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w, w["kid"].(string)
+	}
+	igual := wrap(t, f.B, f.B)
+	s1, id1 := sella(g.A, f.Q)
+	s2, id2 := sella(x.A, g.Q)
+	t1, t2 := pq(t, f.q2, id1), pq(t, g.q2, id2)
+	h := &reloj{time.Unix(1e9, 0)}
+	lector := func(docs ...[]byte) *Reader {
+		return &Reader{Fetch: fuente(new(int), docs...), Accept: []string{"ML-DSA-65"}, Open: true, Sealed: true, MaxAge: time.Hour, MinRefetch: time.Minute, now: h.now}
+	}
+	r := lector(doc(igual), doc(igual, s1), doc(igual, s1, s2))
+	quiere(t, "primer cambio", r.Verify(t1), nil)
+	quiere(t, "segundo cambio, antes de la espera mínima", r.Verify(t2), ErrNoKey)
+	h.t = h.t.Add(time.Minute)
+	quiere(t, "segundo cambio", r.Verify(t2), nil)
+	quiere(t, "la anterior, todavía vigente", r.Verify(t1), nil)
+	quiere(t, "la anterior, retirada", lector(doc(igual, s2)).Verify(t1), ErrNoKey)
+
+	// El emisor se olvida y cambia la de adentro sin cambiar el número.
+	mal := con(s1, M{"kty": "AKP", "alg": "ML-DSA-65", "kid": id1, "pub": g.Q["pub"]})
+	quiere(t, "cambio sin número nuevo", lector(doc(igual, mal)).Verify(pq(t, g.q2, id1)), ErrSeal)
+	// Primer cambio en el lugar, con el número viejo: esta variante no lo acepta.
+	quiere(t, "primer cambio con el número viejo", lector(doc(wrap(t, f.B, f.Q))).Verify(pq(t, f.q2, "rsa-2")), ErrSeal)
+	// La que no cambió lleva la misma adentro, con su número de siempre.
+	r = lector(doc(igual, s1))
+	r.Accept = []string{"RS256"}
+	quiere(t, "la que no cambió", r.Verify(rs(t, f.r2, "rsa-2")), nil)
+	// Quien no se pasó no nota nada.
+	r = &Reader{Fetch: fuente(new(int), doc(s2, s1, igual)), Accept: []string{"RS256"}, MaxAge: time.Hour, MinRefetch: time.Minute}
+	quiere(t, "el que no se pasó", r.Verify(rs(t, f.r2, "rsa-2")), nil)
+}
+
+// Los ejemplos de la RFC 9964 usan como kid la huella de la clave que sale de una semilla de ceros.
+func TestHuellaMLDSADeLaNorma(t *testing.T) {
+	k, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Thumbprint(M{"kty": "AKP", "alg": "ML-DSA-65", "pub": enc(k.PublicKey().Bytes())})
+	if err != nil || got != "Suiu29qbfuaBaR4Ats-c6XQBePB_OpAxAwcTR_0KXVM" {
+		t.Fatal(got, err)
+	}
+}
+
+// Una caída breve mientras se busca una clave nueva no puede frenar la renovación de la copia vencida.
+func TestCaidaBreve(t *testing.T) {
+	f := setup(t)
+	caido := errors.New("caído")
+	n, anda, t0 := 0, true, time.Unix(1e9, 0)
+	h := &reloj{t0}
+	r := &Reader{Fetch: func() ([]byte, error) {
+		n++
+		if !anda {
+			return nil, caido
+		}
+		return doc(f.A), nil
+	}, Accept: []string{"RS256"}, MaxAge: time.Minute, MinRefetch: 10 * time.Second, now: h.now}
+	tok := rs(t, f.r1, "rsa-1")
+	quiere(t, "al empezar", r.Verify(tok), nil)
+	h.t, anda = t0.Add(59*time.Second), false
+	quiere(t, "segundo 59, clave desconocida y servidor caído", r.Verify(rs(t, f.r2, "rsa-2")), caido)
+	h.t, anda = t0.Add(60*time.Second), true
+	quiere(t, "segundo 60, copia vencida y servidor recuperado", r.Verify(tok), nil)
+	if n != 3 {
+		t.Fatalf("%d descargas, se esperaban 3", n)
+	}
+}
+
+// Retirar de urgencia una clave clásica robada sin perder la clave nueva.
+func TestRetirarLaClasica(t *testing.T) {
+	fachada := func(kid string) M {
+		k, err := Facade(kid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	// pasa corre los mismos tokens contra la lista de antes y la de después, con lectores que tenían copia.
+	type paso struct {
+		que           string
+		tok           string
+		antes, despue error
+	}
+	corre := func(t *testing.T, antes, despues []byte, nuevos, viejos []paso) {
+		for i, g := range [][]paso{nuevos, viejos} {
+			for _, p := range g {
+				h := &reloj{time.Unix(1e9, 0)}
+				r := &Reader{Fetch: fuente(new(int), antes, despues), Accept: []string{"RS256"}, MaxAge: time.Hour, MinRefetch: time.Minute, now: h.now}
+				if i == 0 {
+					r.Accept, r.Open = []string{"ML-DSA-65"}, true
+				}
+				r.search = h.t // que no relea por su cuenta: se mira la copia tal cual
+				quiere(t, p.que+", antes", r.Verify(p.tok), p.antes)
+				h.t = h.t.Add(time.Hour)
+				quiere(t, p.que+", con la lista renovada", r.Verify(p.tok), p.despue)
+			}
+		}
+	}
+
+	t.Run("con sello, robada la clásica que firma", func(t *testing.T) {
+		f := setup(t)
+		s, err := WrapSealed(fachada("x"), f.Q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := s["kid"].(string)
+		A, B := wrap(t, f.A, f.A), wrap(t, f.B, f.B)
+		corre(t, doc(A, B, s), doc(A, s),
+			[]paso{{"token nuevo", pq(t, f.q2, id), nil, nil}},
+			[]paso{{"token falso con la robada", rs(t, f.r2, "rsa-2"), nil, ErrNoKey}, {"token de otra clásica", rs(t, f.r1, "rsa-1"), nil, nil}})
+	})
+	t.Run("con sello, se cambia la de afuera de la nueva", func(t *testing.T) {
+		f := setup(t)
+		s1, _ := WrapSealed(f.B, f.Q)
+		s2, _ := WrapSealed(fachada("x"), f.Q)
+		id := s1["kid"].(string)
+		if s2["kid"] != id || s1["n"] == s2["n"] {
+			t.Fatal("tenía que cambiar solo la de afuera")
+		}
+		A := wrap(t, f.A, f.A)
+		corre(t, doc(A, s1), doc(A, s2),
+			[]paso{{"token nuevo", pq(t, f.q2, id), nil, nil}},
+			[]paso{{"token falso con la de afuera robada", rs(t, f.r2, id), nil, ErrSig}, {"token de otra clásica", rs(t, f.r1, "rsa-1"), nil, nil}})
+	})
+	t.Run("sin sello, la robada firmaba para los viejos", func(t *testing.T) {
+		f, g := setup(t), setup(t)
+		nueva := maps.Clone(g.A)
+		nueva["kid"] = "rsa-3"
+		corre(t, doc(wrap(t, f.B, f.Q)), doc(wrap(t, fachada("rsa-2"), f.Q), wrap(t, nueva, nueva)),
+			[]paso{{"token nuevo", pq(t, f.q2, "rsa-2"), nil, nil}},
+			[]paso{{"token falso con la robada", rs(t, f.r2, "rsa-2"), nil, ErrSig}, {"token de la clásica nueva", rs(t, g.r1, "rsa-3"), ErrNoKey, nil}})
+	})
+}
+
+// La forma propuesta: obligatoria en las claves nuevas, recomendada en las de siempre. Todo tiene que dar
+// igual si las de siempre traen su lugar listo o si no.
+func TestListaDelEmisor(t *testing.T) {
+	f, g := setup(t), setup(t)
+	n1, err1 := NewEntry(f.Q)
+	n2, err2 := NewEntry(g.Q)
+	if err := errors.Join(err1, err2); err != nil {
+		t.Fatal(err)
+	}
+	id1, id2 := n1["kid"].(string), n2["kid"].(string)
+	conLugar, err := List([]map[string]any{f.A, f.B}, []map[string]any{n1, n2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for nombre, lista := range map[string][]byte{"con el lugar listo": conLugar, "sin tocar las de siempre": doc(n2, f.A, n1, f.B)} {
+		t.Run(nombre, func(t *testing.T) {
+			lector := func(open bool, accept ...string) *Reader {
+				return &Reader{Fetch: fuente(new(int), lista), Accept: accept, Open: open, Sealed: open, MaxAge: time.Hour, MinRefetch: time.Minute}
+			}
+			pasado, comun := lector(true, "ML-DSA-65"), lector(false, "RS256")
+			quiere(t, "el que se pasó, token nuevo", pasado.Verify(pq(t, f.q2, id1)), nil)
+			quiere(t, "el que se pasó, otra clave nueva", pasado.Verify(pq(t, g.q2, id2)), nil)
+			quiere(t, "el que se pasó, token viejo", pasado.Verify(rs(t, f.r1, "rsa-1")), ErrAlg)
+			quiere(t, "el que se pasó, token nuevo con el kid de una vieja", pasado.Verify(pq(t, f.q2, "rsa-1")), ErrMismatch)
+			quiere(t, "el que no se pasó", comun.Verify(rs(t, f.r1, "rsa-1")), nil)
+			quiere(t, "el que no se pasó, token nuevo", comun.Verify(pq(t, f.q2, id1)), ErrAlg)
+			quiere(t, "token viejo con el kid de una nueva", comun.Verify(rs(t, f.r1, id1)), ErrSig)
+			quiere(t, "el que ya abre, pero acepta la vieja", lector(true, "RS256").Verify(rs(t, f.r1, "rsa-1")), nil)
+		})
+	}
+	// El primer día todavía no hay ninguna clave nueva.
+	primero, err := List([]map[string]any{f.A}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Reader{Fetch: fuente(new(int), primero), Accept: []string{"RS256"}, MaxAge: time.Hour, MinRefetch: time.Minute}
+	quiere(t, "primer día", r.Verify(rs(t, f.r1, "rsa-1")), nil)
+}
+
+// Una respuesta que no es una lista (una página de mantenimiento, por ejemplo) no reemplaza la copia buena.
+func TestRespuestaQueNoEsLista(t *testing.T) {
+	f := setup(t)
+	t0 := time.Unix(1e9, 0)
+	bueno, falso := rs(t, f.r1, "rsa-1"), rs(t, f.r2, "nadie")
+	for _, mala := range []string{"<html>mantenimiento</html>", "{}", `{"keys":null}`, `{"keys":{}}`, "[]", "null"} {
+		h := &reloj{t0}
+		r := &Reader{Fetch: fuente(new(int), doc(f.A), []byte(mala), doc(f.A)), Accept: []string{"RS256"}, MaxAge: 5 * time.Minute, MinRefetch: 30 * time.Second, now: h.now}
+		quiere(t, "al empezar", r.Verify(bueno), nil)
+		h.t = t0.Add(time.Minute)
+		quiere(t, mala+": token falso", r.Verify(falso), ErrNoKey)
+		quiere(t, mala+": token bueno enseguida", r.Verify(bueno), nil)
+
+		h = &reloj{t0}
+		r = &Reader{Fetch: fuente(new(int), doc(f.A), []byte(mala), doc(f.A)), Accept: []string{"RS256"}, MaxAge: 5 * time.Minute, MinRefetch: 30 * time.Second, now: h.now}
+		quiere(t, "al empezar", r.Verify(bueno), nil)
+		h.t = t0.Add(5 * time.Minute)
+		quiere(t, mala+": copia vencida", r.Verify(bueno), ErrList)
+		h.t = h.t.Add(retryExpired)
+		quiere(t, mala+": un segundo después", r.Verify(bueno), nil)
+	}
+}
+
+// La descarga no sigue un desvío a una dirección sin HTTPS, y respeta lo que diga el cliente en los demás.
+func TestDesvio(t *testing.T) {
+	f := setup(t)
+	lista := http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) { w.Write(doc(f.A)) })
+	claro, seguro := httptest.NewServer(lista), httptest.NewTLSServer(lista)
+	defer claro.Close()
+	defer seguro.Close()
+	malo, bueno := httptest.NewTLSServer(http.RedirectHandler(claro.URL, 302)), httptest.NewTLSServer(http.RedirectHandler(seguro.URL, 302))
+	defer malo.Close()
+	defer bueno.Close()
+	if _, err := HTTPFetch(malo.Client(), malo.URL, 50000, 5*time.Second)(); err == nil {
+		t.Fatal("siguió un desvío a http")
+	}
+	c := bueno.Client()
+	_, err := HTTPFetch(c, bueno.URL, 50000, 5*time.Second)()
+	quiere(t, "desvío a https", err, nil)
+	no := errors.New("sin desvíos")
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return no }
+	_, err = HTTPFetch(c, bueno.URL, 50000, 5*time.Second)()
+	quiere(t, "el cliente no quiere desvíos", err, no)
+}
+
+// El corte y la edad máxima valen al aceptar, no solo al empezar.
+func TestDescargaLenta(t *testing.T) {
+	f := setup(t)
+	t0 := time.Unix(1e9, 0)
+	h := &reloj{t0}
+	r := &Reader{Fetch: func() ([]byte, error) { h.t = h.t.Add(3 * time.Second); return doc(f.A), nil },
+		Accept: []string{"ML-DSA-65"}, Open: true, Old: []string{"RS256"}, OldUntil: t0.Add(time.Second), MaxAge: time.Minute, MinRefetch: time.Second, now: h.now}
+	quiere(t, "el plazo venció mientras descargaba", r.Verify(rs(t, f.r1, "rsa-1")), ErrAlg)
+
+	n := 0
+	h = &reloj{t0}
+	r = &Reader{Fetch: func() ([]byte, error) {
+		if n++; n == 1 {
+			return doc(f.B), nil
+		}
+		h.t = h.t.Add(2 * time.Minute)
+		return doc(f.A, f.B), nil
+	}, Accept: []string{"RS256"}, MaxAge: time.Minute, MinRefetch: time.Second, now: h.now}
+	quiere(t, "la lista nueva llegó vencida", r.Verify(rs(t, f.r1, "rsa-1")), ErrNoKey)
+}
+
+// Durante el pase la firma vieja vale con las claves de siempre, con o sin lugar listo, y no con la clave
+// de afuera de una clave nueva.
+func TestPaseSinLaDeAfuera(t *testing.T) {
+	f := setup(t)
+	nueva, err := WrapSealed(f.B, f.Q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &reloj{time.Unix(1e9, 0)}
+	for _, siempre := range []M{f.A, wrap(t, f.A, f.A)} {
+		r := &Reader{Fetch: fuente(new(int), doc(siempre, nueva)), Accept: []string{"ML-DSA-65"}, Open: true, Sealed: true,
+			Old: []string{"RS256"}, OldUntil: h.t.Add(time.Hour), MaxAge: time.Minute, MinRefetch: time.Second, now: h.now}
+		quiere(t, "clave de siempre", r.Verify(rs(t, f.r1, "rsa-1")), nil)
+		quiere(t, "clave nueva", r.Verify(pq(t, f.q2, nueva["kid"].(string))), nil)
+		quiere(t, "la de afuera de la nueva", r.Verify(rs(t, f.r2, nueva["kid"].(string))), ErrMismatch)
+	}
+}
+
+// List no publica una lista con números o claves de afuera repetidos, ni con entradas rotas.
+func TestListRechaza(t *testing.T) {
+	f := setup(t)
+	e, err := NewEntry(f.Q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repetida, err := WrapSealed(f.A, f.Q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for que, l := range map[string][2][]map[string]any{
+		"kid repetido":                {nil, {e, e}},
+		"clave de afuera repetida":    {{f.A}, {repetida}},
+		"adentro null":                {nil, {con(f.B, nil)}},
+		"sin nada adentro":            {nil, {f.B}},
+		"otro kid adentro":            {nil, {con(f.B, f.A)}},
+		"una mamushka dentro de otra": {nil, {con(f.B, con(f.B, f.B))}},
+	} {
+		if _, err := List(l[0], l[1]); err == nil {
+			t.Errorf("%s: List la aceptó", que)
+		}
+	}
+	if _, err := List([]map[string]any{f.A, f.B}, []map[string]any{e}); err != nil {
+		t.Error(err)
+	}
+}
